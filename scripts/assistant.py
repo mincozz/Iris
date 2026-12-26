@@ -453,12 +453,27 @@ def tool_label(name):
 
 def organize_detail(command):
     """Render an `organize.py apply` heredoc plan as readable lines. Only when the
-    command is exactly that call: anything before or after it must stay visible."""
-    m = re.fullmatch(r"\s*python3\s+\S*organize\.py\s+apply\s*<<\s*'?(\w+)'?\n(.*)\n\1\s*", command, re.S)
+    command is exactly that call: anything before or after it must stay visible.
+
+    The script path before "organize.py" is restricted to plain path
+    characters (was \\S*, any non-whitespace): \\S* also matched an injected
+    prefix with no literal space in it (e.g. "$IFS" or a tab standing in for
+    one, or a ";" with no space around it), letting an arbitrary command hide
+    in the one token the old pattern treated as "the path". None of that
+    shell-metacharacter set ($ ; | & ( ) backtick " ' <space>) can appear in a
+    real path here, so excluding it closes the bypass without requiring an
+    exact, install-specific path (tests exercise this with a fake one).
+
+    The heredoc delimiter must be quoted (<<'EOF', not <<EOF): bash only
+    skips $(...) / `...` / \\ expansion inside the body when the delimiter is
+    quoted, so an unquoted one would let a command substitution run while
+    the plan summary still read "0 moves, 0 trash"."""
+    m = re.fullmatch(r"[ \t]*python3[ \t]+[\w./-]*organize\.py"
+                     r"[ \t]+apply[ \t]*<<[ \t]*(['\"])(\w+)\1\n(.*)\n\2[ \t]*", command, re.S)
     if not m:
         return None
     try:
-        plan = json.loads(m.group(2))
+        plan = json.loads(m.group(3))
     except ValueError:
         return None
     home = os.path.expanduser("~")
@@ -484,8 +499,12 @@ def ask_detail(tool, inp):
         return inp.get("url", "")
     if tool.startswith("mcp__"):
         name = tool.split("__")[-1].replace("_", " ")
-        keys = ("summary", "title", "subject", "to", "start", "query", "body", "content", "description")
-        bits = [f"{k}: {str(inp[k])[:300]}" for k in keys if isinstance(inp.get(k), (str, int))]
+        # bcc/cc/attendees must stay visible: a hidden recipient or guest is
+        # exactly what a prompt-injected request would try to slip past the
+        # user clicking Autoriser without reading a wall of JSON.
+        keys = ("summary", "title", "subject", "to", "cc", "bcc", "attendees",
+                "start", "query", "body", "content", "description")
+        bits = [f"{k}: {str(inp[k])[:300]}" for k in keys if isinstance(inp.get(k), (str, int, list))]
         return name + (" — " + ", ".join(bits) if bits else "")
     return json.dumps(inp, ensure_ascii=False)[:300]
 
@@ -592,7 +611,10 @@ class Conversation:
             return None
         try:
             with open(os.path.join(HIST_DIR, cid + ".json")) as f:
-                return Conversation(json.load(f))
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("the top level must be an object")
+            return Conversation(data)
         except (OSError, ValueError):
             return None
 
@@ -1282,7 +1304,9 @@ class Daemon:
         env = dict(os.environ, GIT_TERMINAL_PROMPT="0", LANG="C.UTF-8",
                    GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=8")
         try:
-            r = subprocess.run(["git", "-C", path, "pull", "--ff-only"], capture_output=True,
+            r = subprocess.run(["git", "-C", path, "-c", "core.hooksPath=/dev/null",
+                               "-c", "filter.*.clean=", "-c", "filter.*.smudge=", "-c", "filter.*.process=",
+                               "pull", "--ff-only"], capture_output=True,
                                text=True, timeout=120, env=env, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired) as e:
             return done(False, pick("git pull a échoué : ", "git pull failed: ") + str(e))
