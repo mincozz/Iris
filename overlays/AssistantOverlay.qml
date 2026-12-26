@@ -249,6 +249,15 @@ PanelWindow {
         return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
                 .replace(/([\\\[\]_*`~])/g, "\\$1")
     }
+    // Markdown images (`![alt](url)`) make TextEdit's Markdown renderer fetch
+    // the url eagerly, with no click and no Autoriser card — a prompt-injected
+    // page or mail could use that to beacon out. Iris never needs to show an
+    // image in her own replies (attachments are read with the Read tool, not
+    // echoed as Markdown), so every image marker is downgraded to a plain
+    // link: still readable, never auto-fetched.
+    function noAutoImages(t) {
+        return t.replace(/!(\[[^\]\n]*\]\([^)\n]*\))/g, "$1")
+    }
     function linkify(t) {
         return t.replace(/`((?:~\/|~$|\/)[^`\n]*)`/g, (m, p) => {
             p = p.trim()
@@ -1197,7 +1206,7 @@ PanelWindow {
                         width: Math.min(implicitWidth, list.width * 0.86 - 28)
                         readOnly: true
                         selectByMouse: true
-                        text: msg.mine || msg.role === "error" ? msg.text : overlay.linkify(msg.text)
+                        text: msg.mine || msg.role === "error" ? msg.text : overlay.linkify(overlay.noAutoImages(msg.text))
                         textFormat: msg.mine ? TextEdit.PlainText : TextEdit.MarkdownText
                         wrapMode: TextEdit.Wrap
                         color: msg.mine ? overlay.theme.bg

@@ -101,6 +101,8 @@ def load():
     try:
         with open(CONFIG) as f:
             data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("the top level must be an object")
     except (OSError, ValueError):
         data = {}
     for k, v in DEFAULTS.items():
@@ -150,15 +152,70 @@ def short(path):
     return path.replace(HOME, "~", 1)
 
 
-# A repo's own .git/config is untrusted (a .git folder taken from a zip…): no
-# fsmonitor command, no hooks. shortcut: remote.*.uploadpack / url.*.insteadOf
-# are not neutralised; upgrade if repos from unknown sources live under repo_roots.
-GIT_SAFE = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+# A repo's own .git/config is untrusted (a .git folder taken from a zip,
+# a cloned third-party project…): no fsmonitor command, no hooks, no "ext::"
+# remote helper (never needed for a plain clone; it runs an arbitrary command
+# by design). Content filters (clean/smudge/process, run by `git status`/
+# `git add` on a changed file) are handled below by clearing the repo's own
+# declared driver names: git has no wildcard for a filter driver's name
+# (unlike url.*.insteadOf), so "-c filter.*.clean=" matches nothing, but a
+# later "-c filter.<real-name>.clean=" does win over the repo's own config.
+#
+# A remote's `uploadpack`/`proxy` override (run on `git fetch`, including
+# over a same-machine path) cannot be neutralised the same way: git treats
+# uploadpack/proxy as a multi-value key and keeps "the first" one given
+# (confirmed by test — a later "-c remote.<name>.uploadpack=..." does not
+# win, with a warning that more than one was given), and disabling local
+# fetches outright (protocol.file.allow=never) would also break every
+# legitimate same-machine clone, including Iris's own update check. So a
+# repo whose config declares either key is refused outright below, before
+# any git command touches it — not run with a neutralised override.
+GIT_SAFE = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+            "-c", "protocol.ext.allow=never"]
+
+FILTER_RE = re.compile(r"(?:^|[ \t])filter=(\S+)", re.M)
+UNSAFE_REMOTE_RE = re.compile(r"^\s*(?:uploadpack|proxy)\s*=", re.M)
+_REPO_SCAN_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__"}
+
+
+def _repo_filters(repo):
+    """Filter driver names declared by `filter=<name>` in any .gitattributes
+    under `repo` (bounded walk, read-only). A name an attacker chose cannot be
+    neutralised by guessing: read what the repo itself declares instead."""
+    filters = set()
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [d for d in dirnames if d not in _REPO_SCAN_SKIP_DIRS]
+        if ".gitattributes" in filenames:
+            try:
+                with open(os.path.join(dirpath, ".gitattributes"), errors="replace") as f:
+                    filters.update(FILTER_RE.findall(f.read()))
+            except OSError:
+                pass
+        if len(filters) > 50 or len(dirpath) - len(repo) > 400:   # pathological repo: stop scanning
+            break
+    return filters
+
+
+def _repo_unsafe_remote(repo):
+    """True if .git/config sets `uploadpack` or `proxy` on any remote — never
+    the case for an ordinary clone, and not something a -c override can
+    reliably beat (see comment above GIT_SAFE)."""
+    try:
+        with open(os.path.join(repo, ".git", "config"), errors="replace") as f:
+            return bool(UNSAFE_REMOTE_RE.search(f.read()))
+    except OSError:
+        return False
 
 
 def run(cmd, cwd=None, timeout=20):
     if cmd and cmd[0] == "git":
-        cmd = ["git", *GIT_SAFE, *cmd[1:]]
+        if cwd and _repo_unsafe_remote(cwd):
+            return 1, ""
+        extra = []
+        if cwd:
+            for name in _repo_filters(cwd):
+                extra += [f"filter.{name}.clean=", f"filter.{name}.smudge=", f"filter.{name}.process="]
+        cmd = ["git", *GIT_SAFE, *(x for c in extra for x in ("-c", c)), *cmd[1:]]
     try:
         r = subprocess.run(cmd, cwd=cwd, env=GIT_ENV, capture_output=True,
                            text=True, timeout=timeout)
